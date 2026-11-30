@@ -3,6 +3,13 @@ import { ChevronLeft, Move, ZoomIn, RotateCcw, Volume2, Sparkles, Info, Camera }
 import { Animal } from '@/types/animal';
 import ModelViewer from './ModelViewer';
 import CameraPermissionModal, { CameraErrorSituation } from '@/components/common/CameraPermissionModal';
+import {
+  checkCameraOrArPermissionDenied,
+  checkWebXRARSupport,
+  isWebXRCandidate,
+  isWebXrPermissionDenied,
+  setWebXrPermissionDenied
+} from '@/utils/arPermissions';
 
 interface MobileARFallbackViewerProps {
   animal: Animal;
@@ -27,6 +34,9 @@ export const MobileARFallbackViewer: React.FC<MobileARFallbackViewerProps> = ({
   const hasAttemptedPermissionRef = useRef<boolean>(false);
   const launchedByUserRef = useRef<boolean>(false);
   const retryTimerRef = useRef<number | null>(null);
+  const arFallbackTimerRef = useRef<number | null>(null);
+  const isMountedRef = useRef<boolean>(false);
+  const isPermissionModalDismissedRef = useRef<boolean>(false);
 
   const [isPlayingAudio, setIsPlayingAudio] = useState<boolean>(false);
   const [noticeMessage, setNoticeMessage] = useState<string>(
@@ -35,25 +45,8 @@ export const MobileARFallbackViewer: React.FC<MobileARFallbackViewerProps> = ({
       : ''
   );
   const [canActivateNativeAR, setCanActivateNativeAR] = useState<boolean>(false);
-
-  const checkAnyArPermissionDenied = useCallback(async (): Promise<boolean> => {
-    if (typeof navigator === 'undefined' || !navigator.permissions || typeof navigator.permissions.query !== 'function') {
-      return false;
-    }
-
-    const permissionNames = ['xr-spatial-tracking', 'camera'] as PermissionName[];
-    for (const name of permissionNames) {
-      try {
-        const status = await navigator.permissions.query({ name });
-        if (status.state === 'denied') {
-          return true;
-        }
-      } catch {
-        // Browsers such as Safari iOS do not support querying these names
-      }
-    }
-    return false;
-  }, []);
+  const [useWebXRMode, setUseWebXRMode] = useState<boolean>(() => isWebXRCandidate());
+  const [allowSceneViewerFallback, setAllowSceneViewerFallback] = useState<boolean>(false);
 
   // Explicit permission & modal state machine
   const [permissionStatus, setPermissionStatus] = useState<'idle' | 'requesting' | 'granted' | 'denied' | 'error'>(
@@ -62,13 +55,15 @@ export const MobileARFallbackViewer: React.FC<MobileARFallbackViewerProps> = ({
   const [isPermissionModalOpen, setIsPermissionModalOpen] = useState<boolean>(
     Boolean(initialPermissionSituation)
   );
-  const [isPermissionModalDismissed, setIsPermissionModalDismissed] = useState<boolean>(false);
   const [permissionSituation, setPermissionSituation] = useState<CameraErrorSituation>(
     initialPermissionSituation || 'permission-denied'
   );
   const [modalCustomMessage, setModalCustomMessage] = useState<string>('');
   const [isRetryingPermission, setIsRetryingPermission] = useState<boolean>(false);
   const [retryFailed, setRetryFailed] = useState<boolean>(false);
+
+  const effectiveArModes =
+    useWebXRMode && !allowSceneViewerFallback ? 'webxr' : 'scene-viewer quick-look';
 
   /**
    * Probes mobile camera permission via getUserMedia and immediately releases the stream,
@@ -85,7 +80,7 @@ export const MobileARFallbackViewer: React.FC<MobileARFallbackViewerProps> = ({
         setPermissionStatus('error');
         setPermissionSituation('insecure-context');
         setModalCustomMessage('Akses kamera browser memerlukan koneksi aman (HTTPS).');
-        if (isExplicitUserAction || !isPermissionModalDismissed) {
+        if (isExplicitUserAction || !isPermissionModalDismissedRef.current) {
           setIsPermissionModalOpen(true);
         }
         return false;
@@ -99,7 +94,7 @@ export const MobileARFallbackViewer: React.FC<MobileARFallbackViewerProps> = ({
         setPermissionStatus('error');
         setPermissionSituation('unsupported-browser');
         setModalCustomMessage('Peramban tidak mendukung akses kamera.');
-        if (isExplicitUserAction || !isPermissionModalDismissed) {
+        if (isExplicitUserAction || !isPermissionModalDismissedRef.current) {
           setIsPermissionModalOpen(true);
         }
         return false;
@@ -108,7 +103,9 @@ export const MobileARFallbackViewer: React.FC<MobileARFallbackViewerProps> = ({
       try {
         setPermissionStatus('requesting');
 
-        const anyArDenied = await checkAnyArPermissionDenied();
+        const anyArDenied = await checkCameraOrArPermissionDenied();
+        if (!isMountedRef.current) return false;
+
         if (anyArDenied) {
           setPermissionStatus('denied');
           setPermissionSituation('permission-denied');
@@ -116,7 +113,7 @@ export const MobileARFallbackViewer: React.FC<MobileARFallbackViewerProps> = ({
             'Kami membutuhkan akses kamera agar kamu dapat melihat objek 3D secara langsung melalui Augmented Reality.'
           );
           setNoticeMessage('Izin kamera ditolak. Anda dapat menggunakan Mode 3D Interaktif.');
-          if (isExplicitUserAction || !isPermissionModalDismissed) {
+          if (isExplicitUserAction || !isPermissionModalDismissedRef.current) {
             setIsPermissionModalOpen(true);
           }
           return false;
@@ -129,16 +126,23 @@ export const MobileARFallbackViewer: React.FC<MobileARFallbackViewerProps> = ({
         // Immediately stop probe tracks so hardware camera is free for Scene Viewer / WebXR
         stream.getTracks().forEach((track) => track.stop());
 
+        if (!isMountedRef.current) return false;
+
         setPermissionStatus('granted');
         setIsPermissionModalOpen(false);
-        setIsPermissionModalDismissed(false);
+        isPermissionModalDismissedRef.current = false;
         setRetryFailed(false);
         setNoticeMessage('');
         return true;
       } catch (err: any) {
+        if (!isMountedRef.current) return false;
         console.warn('Mobile camera permission error:', err);
 
-        if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+        if (
+          err.name === 'NotAllowedError' ||
+          err.name === 'PermissionDeniedError' ||
+          err.name === 'SecurityError'
+        ) {
           setPermissionStatus('denied');
           setPermissionSituation('permission-denied');
           setModalCustomMessage(
@@ -162,14 +166,36 @@ export const MobileARFallbackViewer: React.FC<MobileARFallbackViewerProps> = ({
           setNoticeMessage('Mode AR tidak tersedia. Menampilkan Mode 3D Interaktif.');
         }
 
-        if (isExplicitUserAction || !isPermissionModalDismissed) {
+        if (isExplicitUserAction || !isPermissionModalDismissedRef.current) {
           setIsPermissionModalOpen(true);
         }
         return false;
       }
     },
-    [checkAnyArPermissionDenied, isPermissionModalDismissed]
+    []
   );
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    checkWebXRARSupport().then((supported) => {
+      if (isMountedRef.current) {
+        setUseWebXRMode(supported);
+      }
+    });
+
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      if (isMountedRef.current && viewerRef.current) {
+        setCanActivateNativeAR(Boolean(viewerRef.current.canActivateAR));
+      }
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [effectiveArModes]);
 
   // Check camera permission at most once on mount if requested and not already initialized with an error
   useEffect(() => {
@@ -184,13 +210,13 @@ export const MobileARFallbackViewer: React.FC<MobileARFallbackViewerProps> = ({
     }
   }, [checkCameraOnMount, initialPermissionSituation, permissionStatus, requestCameraPermission]);
 
-  // Escape key & unmount audio cleanup
+  // Escape key & unmount audio/timer cleanup
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (isPermissionModalOpen) {
           setIsPermissionModalOpen(false);
-          setIsPermissionModalDismissed(true);
+          isPermissionModalDismissedRef.current = true;
           setRetryFailed(false);
         } else {
           onClose();
@@ -204,6 +230,10 @@ export const MobileARFallbackViewer: React.FC<MobileARFallbackViewerProps> = ({
         window.clearTimeout(retryTimerRef.current);
         retryTimerRef.current = null;
       }
+      if (arFallbackTimerRef.current !== null) {
+        window.clearTimeout(arFallbackTimerRef.current);
+        arFallbackTimerRef.current = null;
+      }
       if (audioRef.current) {
         audioRef.current.pause();
         audioRef.current = null;
@@ -211,23 +241,21 @@ export const MobileARFallbackViewer: React.FC<MobileARFallbackViewerProps> = ({
     };
   }, [isPermissionModalOpen, onClose]);
 
-  const showArDeniedModal = useCallback(
-    (respectDismissed: boolean = false) => {
-      setPermissionStatus('denied');
-      setPermissionSituation('permission-denied');
-      setModalCustomMessage(
-        'Kami membutuhkan akses kamera agar kamu dapat melihat objek 3D secara langsung melalui Augmented Reality.'
-      );
-      setNoticeMessage('Izin kamera ditolak. Anda dapat menggunakan Mode 3D Interaktif.');
-      if (!respectDismissed) {
-        setIsPermissionModalDismissed(false);
-        setIsPermissionModalOpen(true);
-      } else if (!isPermissionModalDismissed) {
-        setIsPermissionModalOpen(true);
-      }
-    },
-    [isPermissionModalDismissed]
-  );
+  const showArDeniedModal = useCallback((respectDismissed: boolean = false) => {
+    setWebXrPermissionDenied(true);
+    setPermissionStatus('denied');
+    setPermissionSituation('permission-denied');
+    setModalCustomMessage(
+      'Kami membutuhkan akses kamera agar kamu dapat melihat objek 3D secara langsung melalui Augmented Reality.'
+    );
+    setNoticeMessage('Izin kamera ditolak. Anda dapat menggunakan Mode 3D Interaktif.');
+    if (!respectDismissed) {
+      isPermissionModalDismissedRef.current = false;
+      setIsPermissionModalOpen(true);
+    } else if (!isPermissionModalDismissedRef.current) {
+      setIsPermissionModalOpen(true);
+    }
+  }, []);
 
   // Sync permission denial when returning from external AR / permission dialog
   useEffect(() => {
@@ -240,13 +268,17 @@ export const MobileARFallbackViewer: React.FC<MobileARFallbackViewerProps> = ({
         return;
       }
 
-      const denied = await checkAnyArPermissionDenied();
+      const denied = await checkCameraOrArPermissionDenied();
       if (denied || arStatus === 'failed') {
         launchedByUserRef.current = false;
         showArDeniedModal(false);
       } else {
         // Allow trailing ar-status="failed" or activateAR() rejection to still trigger the modal
-        window.setTimeout(() => {
+        if (arFallbackTimerRef.current !== null) {
+          window.clearTimeout(arFallbackTimerRef.current);
+        }
+        arFallbackTimerRef.current = window.setTimeout(() => {
+          arFallbackTimerRef.current = null;
           launchedByUserRef.current = false;
         }, 1000);
       }
@@ -256,22 +288,46 @@ export const MobileARFallbackViewer: React.FC<MobileARFallbackViewerProps> = ({
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [checkAnyArPermissionDenied, showArDeniedModal]);
+  }, [showArDeniedModal]);
 
   const handleLaunchNativeAR = useCallback(() => {
+    if (permissionStatus === 'denied' || isWebXrPermissionDenied()) {
+      showArDeniedModal(false);
+      return;
+    }
+
     const viewer = viewerRef.current;
-    if (viewer && typeof viewer.activateAR === 'function') {
+    if (viewer && viewer.canActivateAR && typeof viewer.activateAR === 'function') {
       try {
         launchedByUserRef.current = true;
         const arPromise = viewer.activateAR();
-        if (arPromise && typeof arPromise.catch === 'function') {
-          arPromise.catch((err: any) => {
-            console.warn('Native AR rejected:', err);
-            if (launchedByUserRef.current) {
-              launchedByUserRef.current = false;
-              showArDeniedModal(false);
+        if (arPromise && typeof arPromise.then === 'function') {
+          arPromise.then(
+            () => {
+              if (useWebXRMode && !allowSceneViewerFallback && launchedByUserRef.current) {
+                const status = viewerRef.current?.getAttribute?.('ar-status');
+                if (status !== 'session-started' && status !== 'object-placed') {
+                  if (arFallbackTimerRef.current !== null) {
+                    window.clearTimeout(arFallbackTimerRef.current);
+                  }
+                  arFallbackTimerRef.current = window.setTimeout(() => {
+                    arFallbackTimerRef.current = null;
+                    if (launchedByUserRef.current) {
+                      launchedByUserRef.current = false;
+                      showArDeniedModal(false);
+                    }
+                  }, 100);
+                }
+              }
+            },
+            (err: any) => {
+              console.warn('Native AR rejected:', err);
+              if (launchedByUserRef.current) {
+                launchedByUserRef.current = false;
+                showArDeniedModal(false);
+              }
             }
-          });
+          );
         }
       } catch (err) {
         console.warn('Native AR threw:', err);
@@ -282,23 +338,52 @@ export const MobileARFallbackViewer: React.FC<MobileARFallbackViewerProps> = ({
       }
     } else {
       launchedByUserRef.current = false;
-      setIsPermissionModalDismissed(false);
+      isPermissionModalDismissedRef.current = false;
       requestCameraPermission(true);
     }
-  }, [requestCameraPermission, showArDeniedModal]);
+  }, [allowSceneViewerFallback, permissionStatus, requestCameraPermission, showArDeniedModal, useWebXRMode]);
 
   const handleRetryPermission = useCallback(async () => {
     if (isRetryingPermission) return;
     setIsRetryingPermission(true);
-    setIsPermissionModalDismissed(false);
+    isPermissionModalDismissedRef.current = false;
 
     const granted = await requestCameraPermission(true);
+    if (!isMountedRef.current) return;
+
     if (granted) {
+      const viewer = viewerRef.current;
+
+      // If WebXR failed earlier in this session and model-viewer latched isWebXRBlocked=true,
+      // verify directly whether WebXR AR permission is now allowed before claiming success.
+      if (isWebXrPermissionDenied() && useWebXRMode && !viewer?.canActivateAR && isWebXRCandidate()) {
+        const userActivation = (navigator as any).userActivation;
+        if (!userActivation || userActivation.isActive) {
+          try {
+            const testSession = await (navigator as any).xr.requestSession('immersive-ar', {
+              optionalFeatures: ['hit-test', 'dom-overlay', 'light-estimation']
+            });
+            await testSession.end();
+            setWebXrPermissionDenied(false);
+            setAllowSceneViewerFallback(true);
+          } catch (xrErr: any) {
+            if (!isMountedRef.current) return;
+            if (xrErr?.name === 'NotAllowedError' || xrErr?.name === 'PermissionDeniedError') {
+              showArDeniedModal(false);
+              setIsPermissionModalOpen(true);
+              setRetryFailed(true);
+              setIsRetryingPermission(false);
+              return;
+            }
+          }
+        }
+      }
+
+      if (!isMountedRef.current) return;
       setIsPermissionModalOpen(false);
       setRetryFailed(false);
       setPermissionStatus('granted');
 
-      const viewer = viewerRef.current;
       if (viewer?.canActivateAR && typeof viewer.activateAR === 'function') {
         try {
           launchedByUserRef.current = true;
@@ -338,6 +423,8 @@ export const MobileARFallbackViewer: React.FC<MobileARFallbackViewerProps> = ({
           launchedByUserRef.current = false;
           setNoticeMessage("Izin kamera aktif — ketuk 'Mulai AR' di pojok kanan atas untuk masuk ke mode AR.");
         }
+      } else if (!isWebXrPermissionDenied()) {
+        setNoticeMessage("Izin kamera aktif — ketuk 'Mulai AR' di pojok kanan atas atau jelajahi Mode 3D Interaktif.");
       } else {
         setNoticeMessage('Izin kamera aktif — Anda dapat menggunakan Mode 3D Interaktif.');
       }
@@ -347,7 +434,7 @@ export const MobileARFallbackViewer: React.FC<MobileARFallbackViewerProps> = ({
     }
 
     setIsRetryingPermission(false);
-  }, [isRetryingPermission, requestCameraPermission]);
+  }, [isRetryingPermission, requestCameraPermission, showArDeniedModal, useWebXRMode]);
 
   const handleResetCamera = () => {
     const viewer = viewerRef.current;
@@ -450,7 +537,7 @@ export const MobileARFallbackViewer: React.FC<MobileARFallbackViewerProps> = ({
               {permissionStatus === 'denied' && (
                 <button
                   onClick={() => {
-                    setIsPermissionModalDismissed(false);
+                    isPermissionModalDismissedRef.current = false;
                     setIsPermissionModalOpen(true);
                   }}
                   className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 text-[10px] font-bold border border-amber-400/40 cursor-pointer"
@@ -506,6 +593,7 @@ export const MobileARFallbackViewer: React.FC<MobileARFallbackViewerProps> = ({
           autoRotate={false}
           cameraControls={true}
           ar={true}
+          arModes={effectiveArModes}
           arPlacement="floor"
           arScale="auto"
           showArButton={false}
@@ -519,19 +607,23 @@ export const MobileARFallbackViewer: React.FC<MobileARFallbackViewerProps> = ({
           onArStatusChange={(status) => {
             if (status === 'session-started' || status === 'object-placed') {
               launchedByUserRef.current = false;
+              setWebXrPermissionDenied(false);
               if (retryTimerRef.current !== null) {
                 window.clearTimeout(retryTimerRef.current);
                 retryTimerRef.current = null;
               }
               setNoticeMessage('');
               setPermissionStatus('granted');
-            } else if (status === 'failed' && launchedByUserRef.current) {
-              launchedByUserRef.current = false;
-              if (retryTimerRef.current !== null) {
-                window.clearTimeout(retryTimerRef.current);
-                retryTimerRef.current = null;
+            } else if (status === 'failed') {
+              setCanActivateNativeAR(false);
+              if (launchedByUserRef.current) {
+                launchedByUserRef.current = false;
+                if (retryTimerRef.current !== null) {
+                  window.clearTimeout(retryTimerRef.current);
+                  retryTimerRef.current = null;
+                }
+                showArDeniedModal(false);
               }
-              showArDeniedModal(false);
             }
           }}
           className="w-full h-full"
@@ -581,7 +673,7 @@ export const MobileARFallbackViewer: React.FC<MobileARFallbackViewerProps> = ({
         onRetry={handleRetryPermission}
         onClose={() => {
           setIsPermissionModalOpen(false);
-          setIsPermissionModalDismissed(true);
+          isPermissionModalDismissedRef.current = true;
           setRetryFailed(false);
         }}
         isRetrying={isRetryingPermission}

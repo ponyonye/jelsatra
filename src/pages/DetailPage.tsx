@@ -9,6 +9,13 @@ import CameraARViewer from '@/ar/CameraARViewer';
 import MobileARFallbackViewer from '@/ar/MobileARFallbackViewer';
 import { CameraErrorSituation } from '@/components/common/CameraPermissionModal';
 import { isMobileDevice } from '@/utils/device';
+import {
+  checkCameraOrArPermissionDenied,
+  checkWebXRARSupport,
+  isWebXRCandidate,
+  isWebXrPermissionDenied,
+  setWebXrPermissionDenied
+} from '@/utils/arPermissions';
 
 export const DetailPage: React.FC = () => {
   const { slug } = useParams<{ slug: string }>();
@@ -16,6 +23,8 @@ export const DetailPage: React.FC = () => {
   const viewerRef = useRef<any>(null);
   const launchedByUserRef = useRef<boolean>(false);
   const preCheckedDeniedRef = useRef<boolean>(false);
+  const arFallbackTimerRef = useRef<number | null>(null);
+  const isAROpenRef = useRef<boolean>(false);
 
   const animals: Animal[] = animalsData as Animal[];
   const animal = animals.find((a) => a.slug === slug);
@@ -24,44 +33,76 @@ export const DetailPage: React.FC = () => {
   const [loadPercent, setLoadPercent] = useState<number>(0);
   const [isAROpen, setIsAROpen] = useState<boolean>(false);
   const [initialArError, setInitialArError] = useState<CameraErrorSituation | undefined>(undefined);
+  const [useWebXRMode, setUseWebXRMode] = useState<boolean>(() => isWebXRCandidate());
 
-  const checkAnyArPermissionDenied = async (): Promise<boolean> => {
-    if (typeof navigator === 'undefined' || !navigator.permissions || typeof navigator.permissions.query !== 'function') {
-      return false;
-    }
+  isAROpenRef.current = isAROpen;
 
-    const permissionNames = ['xr-spatial-tracking', 'camera'] as PermissionName[];
-    for (const name of permissionNames) {
-      try {
-        const status = await navigator.permissions.query({ name });
-        if (status.state === 'denied') {
-          return true;
-        }
-      } catch {
-        // Ignore unsupported permission names on specific browsers (e.g. Safari iOS)
-      }
+  const openDeniedFallback = () => {
+    if (arFallbackTimerRef.current !== null) {
+      window.clearTimeout(arFallbackTimerRef.current);
+      arFallbackTimerRef.current = null;
     }
-    return false;
+    launchedByUserRef.current = false;
+    setWebXrPermissionDenied(true);
+    preCheckedDeniedRef.current = true;
+    setInitialArError('permission-denied');
+    setIsAROpen(true);
   };
 
   useEffect(() => {
     let isMounted = true;
+    let cameraPermissionStatus: PermissionStatus | null = null;
 
     const syncPermissionState = async () => {
-      const denied = await checkAnyArPermissionDenied();
+      const denied = (await checkCameraOrArPermissionDenied()) || isWebXrPermissionDenied();
       if (isMounted) {
         preCheckedDeniedRef.current = denied;
       }
       return denied;
     };
 
+    const handlePermissionChange = () => {
+      if (!isMounted || !cameraPermissionStatus) return;
+      if (cameraPermissionStatus.state === 'denied') {
+        preCheckedDeniedRef.current = true;
+      } else {
+        preCheckedDeniedRef.current = isWebXrPermissionDenied();
+      }
+    };
+
     syncPermissionState();
+
+    checkWebXRARSupport().then((supported) => {
+      if (isMounted) {
+        setUseWebXRMode(supported);
+      }
+    });
+
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.permissions &&
+      typeof navigator.permissions.query === 'function'
+    ) {
+      navigator.permissions
+        .query({ name: 'camera' as PermissionName })
+        .then((status) => {
+          if (!isMounted) return;
+          cameraPermissionStatus = status;
+          if (status.state === 'denied') {
+            preCheckedDeniedRef.current = true;
+          }
+          status.addEventListener?.('change', handlePermissionChange);
+        })
+        .catch(() => {
+          // Ignore browsers without camera permission query support
+        });
+    }
 
     const handleVisibilityChange = async () => {
       if (document.visibilityState !== 'visible') return;
 
       const denied = await syncPermissionState();
-      if (!isMounted || !launchedByUserRef.current || isAROpen) return;
+      if (!isMounted || !launchedByUserRef.current || isAROpenRef.current) return;
 
       const viewer = viewerRef.current;
       const arStatus = viewer?.getAttribute?.('ar-status');
@@ -72,12 +113,14 @@ export const DetailPage: React.FC = () => {
       }
 
       if (denied || arStatus === 'failed') {
-        launchedByUserRef.current = false;
-        setInitialArError('permission-denied');
-        setIsAROpen(true);
+        openDeniedFallback();
       } else {
         // Allow trailing ar-status="failed" or activateAR() rejection to still trigger the modal
-        window.setTimeout(() => {
+        if (arFallbackTimerRef.current !== null) {
+          window.clearTimeout(arFallbackTimerRef.current);
+        }
+        arFallbackTimerRef.current = window.setTimeout(() => {
+          arFallbackTimerRef.current = null;
           launchedByUserRef.current = false;
         }, 1000);
       }
@@ -87,8 +130,13 @@ export const DetailPage: React.FC = () => {
     return () => {
       isMounted = false;
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      cameraPermissionStatus?.removeEventListener?.('change', handlePermissionChange);
+      if (arFallbackTimerRef.current !== null) {
+        window.clearTimeout(arFallbackTimerRef.current);
+        arFallbackTimerRef.current = null;
+      }
     };
-  }, [isAROpen]);
+  }, []);
 
   if (!animal) {
     return (
@@ -120,8 +168,16 @@ export const DetailPage: React.FC = () => {
     const viewer = viewerRef.current;
     const mobile = isMobileDevice();
 
+    if (!mobile) {
+      // Desktop/laptop always uses in-browser Webcam AR experience
+      launchedByUserRef.current = false;
+      setInitialArError(undefined);
+      setIsAROpen(true);
+      return;
+    }
+
     // Synchronous cached pre-check: avoids awaiting before activateAR() so transient user activation is preserved
-    if (mobile && preCheckedDeniedRef.current) {
+    if (preCheckedDeniedRef.current || isWebXrPermissionDenied()) {
       launchedByUserRef.current = false;
       setInitialArError('permission-denied');
       setIsAROpen(true);
@@ -132,26 +188,42 @@ export const DetailPage: React.FC = () => {
       try {
         launchedByUserRef.current = true;
         const arPromise = viewer.activateAR();
-        if (arPromise && typeof arPromise.catch === 'function') {
-          arPromise.catch((err: any) => {
-            console.warn('Native AR activation rejected, switching to fallback AR:', err);
-            if (launchedByUserRef.current) {
-              launchedByUserRef.current = false;
-              setInitialArError('permission-denied');
-              setIsAROpen(true);
+        if (arPromise && typeof arPromise.then === 'function') {
+          arPromise.then(
+            () => {
+              // When WebXR-only mode settles without starting an AR session or firing ar-status="failed",
+              // still open the permission guidance modal instead of silently doing nothing.
+              if (useWebXRMode && launchedByUserRef.current) {
+                const status = viewerRef.current?.getAttribute?.('ar-status');
+                if (status !== 'session-started' && status !== 'object-placed') {
+                  if (arFallbackTimerRef.current !== null) {
+                    window.clearTimeout(arFallbackTimerRef.current);
+                  }
+                  arFallbackTimerRef.current = window.setTimeout(() => {
+                    arFallbackTimerRef.current = null;
+                    if (launchedByUserRef.current) {
+                      openDeniedFallback();
+                    }
+                  }, 100);
+                }
+              }
+            },
+            (err: any) => {
+              console.warn('Native AR activation rejected, switching to fallback AR:', err);
+              if (launchedByUserRef.current) {
+                openDeniedFallback();
+              }
             }
-          });
+          );
         }
       } catch (err: any) {
         console.warn('Native AR threw synchronously, switching to fallback AR:', err);
         if (launchedByUserRef.current) {
-          launchedByUserRef.current = false;
-          setInitialArError('permission-denied');
-          setIsAROpen(true);
+          openDeniedFallback();
         }
       }
     } else {
-      // Non-ARCore devices or desktop/laptop
+      // Non-ARCore devices or when WebXR was previously blocked
       launchedByUserRef.current = false;
       setInitialArError(undefined);
       setIsAROpen(true);
@@ -195,7 +267,7 @@ export const DetailPage: React.FC = () => {
             autoRotate={false}
             cameraControls={true}
             ar={true}
-            arModes="webxr scene-viewer quick-look"
+            arModes={useWebXRMode ? 'webxr' : 'scene-viewer quick-look'}
             arPlacement="floor"
             arScale="auto"
             showArButton={false}
@@ -205,12 +277,14 @@ export const DetailPage: React.FC = () => {
             onProgress={(p) => setLoadPercent(p)}
             onArStatusChange={(status) => {
               if (status === 'session-started' || status === 'object-placed') {
+                if (arFallbackTimerRef.current !== null) {
+                  window.clearTimeout(arFallbackTimerRef.current);
+                  arFallbackTimerRef.current = null;
+                }
                 launchedByUserRef.current = false;
+                setWebXrPermissionDenied(false);
               } else if (status === 'failed' && launchedByUserRef.current) {
-                launchedByUserRef.current = false;
-                preCheckedDeniedRef.current = true;
-                setInitialArError('permission-denied');
-                setIsAROpen(true);
+                openDeniedFallback();
               }
             }}
             className="w-full h-full"
@@ -327,8 +401,8 @@ export const DetailPage: React.FC = () => {
               launchedByUserRef.current = false;
               setIsAROpen(false);
               setInitialArError(undefined);
-              checkAnyArPermissionDenied().then((denied) => {
-                preCheckedDeniedRef.current = denied;
+              checkCameraOrArPermissionDenied().then((denied) => {
+                preCheckedDeniedRef.current = denied || isWebXrPermissionDenied();
               });
             }}
             initialPermissionSituation={initialArError}

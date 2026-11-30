@@ -17,6 +17,7 @@ import { Animal } from '@/types/animal';
 import { ConservationBadge } from '@/components/common/ConservationBadge';
 import ModelViewer from './ModelViewer';
 import CameraPermissionModal, { CameraErrorSituation } from '@/components/common/CameraPermissionModal';
+import { checkCameraPermissionDenied } from '@/utils/arPermissions';
 
 interface CameraARViewerProps {
   animal: Animal;
@@ -48,12 +49,13 @@ export const CameraARViewer: React.FC<CameraARViewerProps> = ({
   // Custom Camera Permission Guidance Modal state
   const [permissionStatus, setPermissionStatus] = useState<'idle' | 'requesting' | 'granted' | 'denied' | 'error'>('idle');
   const [isPermissionModalOpen, setIsPermissionModalOpen] = useState<boolean>(false);
-  const [isPermissionModalDismissed, setIsPermissionModalDismissed] = useState<boolean>(false);
   const [permissionSituation, setPermissionSituation] = useState<CameraErrorSituation>('permission-denied');
   const [modalCustomMessage, setModalCustomMessage] = useState<string>('');
   const [isRetryingPermission, setIsRetryingPermission] = useState<boolean>(false);
   const [retryFailed, setRetryFailed] = useState<boolean>(false);
   const hasAttemptedAutoStartRef = useRef<boolean>(false);
+  const isMountedRef = useRef<boolean>(false);
+  const isPermissionModalDismissedRef = useRef<boolean>(false);
 
   // Model & Audio state
   const [scaleMultiplier, setScaleMultiplier] = useState<number>(1.0);
@@ -86,7 +88,7 @@ export const CameraARViewer: React.FC<CameraARViewerProps> = ({
    * Handles browser feature detection, secure context checks, and granular error categorization.
    */
   const startWebcam = useCallback(
-    async (preferredDeviceId?: string): Promise<boolean> => {
+    async (preferredDeviceId?: string, isExplicitUserAction: boolean = false): Promise<boolean> => {
       // 1. Check secure context (HTTPS or localhost requirement)
       if (
         typeof window !== 'undefined' &&
@@ -94,9 +96,12 @@ export const CameraARViewer: React.FC<CameraARViewerProps> = ({
         window.location.hostname !== 'localhost' &&
         window.location.hostname !== '127.0.0.1'
       ) {
+        setPermissionStatus('error');
         setPermissionSituation('insecure-context');
         setModalCustomMessage('Akses kamera browser memerlukan koneksi aman (HTTPS). Pastikan website diakses melalui protokol https://.');
-        setIsPermissionModalOpen(true);
+        if (isExplicitUserAction || !isPermissionModalDismissedRef.current) {
+          setIsPermissionModalOpen(true);
+        }
         setIsCameraLoading(false);
         setIsCameraActive(false);
         return false;
@@ -108,9 +113,12 @@ export const CameraARViewer: React.FC<CameraARViewerProps> = ({
         !navigator.mediaDevices ||
         typeof navigator.mediaDevices.getUserMedia !== 'function'
       ) {
+        setPermissionStatus('error');
         setPermissionSituation('unsupported-browser');
         setModalCustomMessage('Peramban (browser) yang Anda gunakan saat ini tidak mendukung fitur akses kamera web (getUserMedia).');
-        setIsPermissionModalOpen(true);
+        if (isExplicitUserAction || !isPermissionModalDismissedRef.current) {
+          setIsPermissionModalOpen(true);
+        }
         setIsCameraLoading(false);
         setIsCameraActive(false);
         return false;
@@ -120,6 +128,22 @@ export const CameraARViewer: React.FC<CameraARViewerProps> = ({
         setPermissionStatus('requesting');
         setIsCameraLoading(true);
         setCameraError('');
+
+        const permissionDenied = await checkCameraPermissionDenied();
+        if (!isMountedRef.current) return false;
+
+        if (permissionDenied) {
+          setIsCameraLoading(false);
+          setIsCameraActive(false);
+          setPermissionStatus('denied');
+          setPermissionSituation('permission-denied');
+          setModalCustomMessage('Kami membutuhkan akses kamera agar kamu dapat melihat objek 3D secara langsung melalui Augmented Reality.');
+          setCameraError('Izin akses kamera browser ditolak atau diblokir.');
+          if (isExplicitUserAction || !isPermissionModalDismissedRef.current) {
+            setIsPermissionModalOpen(true);
+          }
+          return false;
+        }
 
         stopWebcam();
 
@@ -149,6 +173,11 @@ export const CameraARViewer: React.FC<CameraARViewerProps> = ({
           }
         }
 
+        if (!isMountedRef.current) {
+          stream.getTracks().forEach((track) => track.stop());
+          return false;
+        }
+
         streamRef.current = stream;
 
         if (videoRef.current) {
@@ -160,11 +189,13 @@ export const CameraARViewer: React.FC<CameraARViewerProps> = ({
           }
         }
 
+        if (!isMountedRef.current) return false;
+
         setPermissionStatus('granted');
         setIsCameraActive(true);
         setIsCameraLoading(false);
         setIsPermissionModalOpen(false);
-        setIsPermissionModalDismissed(false);
+        isPermissionModalDismissedRef.current = false;
         setRetryFailed(false);
 
         // Enumerate video devices to support switching if multiple cameras exist
@@ -172,12 +203,14 @@ export const CameraARViewer: React.FC<CameraARViewerProps> = ({
           try {
             const allDevices = await navigator.mediaDevices.enumerateDevices();
             const inputs = allDevices.filter((d) => d.kind === 'videoinput');
-            setVideoDevices(inputs);
+            if (isMountedRef.current) {
+              setVideoDevices(inputs);
+            }
 
             // Determine if the stream is using front/user or environment camera
             const activeTrack = stream.getVideoTracks()[0];
             const settings = activeTrack?.getSettings?.();
-            if (settings?.facingMode === 'environment') {
+            if (isMountedRef.current && settings?.facingMode === 'environment') {
               setIsMirrored(false);
             }
           } catch (devErr) {
@@ -186,16 +219,21 @@ export const CameraARViewer: React.FC<CameraARViewerProps> = ({
         }
         return true;
       } catch (err: any) {
+        if (!isMountedRef.current) return false;
         console.warn('getUserMedia error:', err);
         setIsCameraLoading(false);
         setIsCameraActive(false);
 
-        if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+        if (
+          err.name === 'NotAllowedError' ||
+          err.name === 'PermissionDeniedError' ||
+          err.name === 'SecurityError'
+        ) {
           setPermissionStatus('denied');
           setPermissionSituation('permission-denied');
           setModalCustomMessage('Kami membutuhkan akses kamera agar kamu dapat melihat objek 3D secara langsung melalui Augmented Reality.');
           setCameraError('Izin akses kamera browser ditolak atau diblokir.');
-          if (!isPermissionModalDismissed) {
+          if (isExplicitUserAction || !isPermissionModalDismissedRef.current) {
             setIsPermissionModalOpen(true);
           }
         } else if (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError') {
@@ -203,7 +241,7 @@ export const CameraARViewer: React.FC<CameraARViewerProps> = ({
           setPermissionSituation('camera-unavailable');
           setModalCustomMessage('Tidak ditemukan sensor kamera pada perangkat Anda. Pastikan kamera internal atau webcam eksternal terhubung dan terpasang dengan baik.');
           setCameraError('Perangkat kamera tidak ditemukan.');
-          if (!isPermissionModalDismissed) {
+          if (isExplicitUserAction || !isPermissionModalDismissedRef.current) {
             setIsPermissionModalOpen(true);
           }
         } else if (err.name === 'NotReadableError' || err.name === 'TrackStartError') {
@@ -211,7 +249,7 @@ export const CameraARViewer: React.FC<CameraARViewerProps> = ({
           setPermissionSituation('camera-in-use');
           setModalCustomMessage('Kamera tidak dapat diakses karena sedang digunakan oleh aplikasi lain (seperti Zoom, Teams, Google Meet, atau aplikasi kamera bawaan).');
           setCameraError('Kamera sedang digunakan aplikasi lain.');
-          if (!isPermissionModalDismissed) {
+          if (isExplicitUserAction || !isPermissionModalDismissedRef.current) {
             setIsPermissionModalOpen(true);
           }
         } else {
@@ -219,14 +257,14 @@ export const CameraARViewer: React.FC<CameraARViewerProps> = ({
           setPermissionSituation('general-error');
           setModalCustomMessage(err.message || 'Gagal memulai kamera perangkat.');
           setCameraError(err.message || 'Gagal memulai kamera perangkat.');
-          if (!isPermissionModalDismissed) {
+          if (isExplicitUserAction || !isPermissionModalDismissedRef.current) {
             setIsPermissionModalOpen(true);
           }
         }
         return false;
       }
     },
-    [stopWebcam, isPermissionModalDismissed]
+    [stopWebcam]
   );
 
   /**
@@ -237,9 +275,11 @@ export const CameraARViewer: React.FC<CameraARViewerProps> = ({
   const handleRetryPermission = useCallback(async () => {
     if (isRetryingPermission) return;
     setIsRetryingPermission(true);
-    setIsPermissionModalDismissed(false);
+    isPermissionModalDismissedRef.current = false;
 
-    const success = await startWebcam(videoDevices[currentDeviceIndex]?.deviceId);
+    const success = await startWebcam(videoDevices[currentDeviceIndex]?.deviceId, true);
+    if (!isMountedRef.current) return;
+
     if (success) {
       setIsPermissionModalOpen(false);
       setRetryFailed(false);
@@ -259,7 +299,7 @@ export const CameraARViewer: React.FC<CameraARViewerProps> = ({
     const nextIndex = (currentDeviceIndex + 1) % videoDevices.length;
     setCurrentDeviceIndex(nextIndex);
     const nextDevice = videoDevices[nextIndex];
-    startWebcam(nextDevice.deviceId);
+    startWebcam(nextDevice.deviceId, true);
   }, [currentDeviceIndex, videoDevices, startWebcam]);
 
   /**
@@ -269,8 +309,8 @@ export const CameraARViewer: React.FC<CameraARViewerProps> = ({
     if (isCameraActive) {
       stopWebcam();
     } else {
-      setIsPermissionModalDismissed(false);
-      startWebcam(videoDevices[currentDeviceIndex]?.deviceId);
+      isPermissionModalDismissedRef.current = false;
+      startWebcam(videoDevices[currentDeviceIndex]?.deviceId, true);
     }
   }, [isCameraActive, stopWebcam, startWebcam, videoDevices, currentDeviceIndex]);
 
@@ -340,7 +380,20 @@ export const CameraARViewer: React.FC<CameraARViewerProps> = ({
     }
   }, []);
 
-  // 1. Initial camera start: runs AT MOST ONCE per mount when autoStartCamera is enabled
+  // 1. Track mount status and clean up media tracks/audio on unmount
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      stopWebcam();
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current = null;
+      }
+    };
+  }, [stopWebcam]);
+
+  // 2. Initial camera start: runs AT MOST ONCE per mount when autoStartCamera is enabled
   useEffect(() => {
     if (autoStartCamera && !hasAttemptedAutoStartRef.current && permissionStatus === 'idle') {
       hasAttemptedAutoStartRef.current = true;
@@ -348,13 +401,13 @@ export const CameraARViewer: React.FC<CameraARViewerProps> = ({
     }
   }, [autoStartCamera, permissionStatus, startWebcam]);
 
-  // 2. Keyboard Escape handling (independent of camera initialization)
+  // 3. Keyboard Escape handling (independent of camera initialization)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (isPermissionModalOpen) {
           setIsPermissionModalOpen(false);
-          setIsPermissionModalDismissed(true);
+          isPermissionModalDismissedRef.current = true;
           setRetryFailed(false);
         } else {
           onClose();
@@ -364,17 +417,6 @@ export const CameraARViewer: React.FC<CameraARViewerProps> = ({
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isPermissionModalOpen, onClose]);
-
-  // 3. Cleanup media tracks and audio on unmount
-  useEffect(() => {
-    return () => {
-      stopWebcam();
-      if (audioRef.current) {
-        audioRef.current.pause();
-        audioRef.current = null;
-      }
-    };
-  }, [stopWebcam]);
 
   const modelSource = animal.modelGlb || '/models/poc-sample.glb';
 
@@ -552,11 +594,11 @@ export const CameraARViewer: React.FC<CameraARViewerProps> = ({
             </div>
             <button
               onClick={() => {
-                setIsPermissionModalDismissed(false);
-                if (cameraError) {
+                isPermissionModalDismissedRef.current = false;
+                if (permissionStatus === 'denied' || cameraError) {
                   setIsPermissionModalOpen(true);
                 } else {
-                  startWebcam();
+                  startWebcam(videoDevices[currentDeviceIndex]?.deviceId, true);
                 }
               }}
               className="px-3.5 py-1.5 rounded-xl bg-[#1c6442] hover:bg-emerald-700 text-white font-bold text-xs shrink-0 self-end sm:self-auto cursor-pointer shadow active:scale-95 transition flex items-center gap-1.5"
@@ -655,6 +697,18 @@ export const CameraARViewer: React.FC<CameraARViewerProps> = ({
               setCanActivateNativeAR(true);
             }
           }}
+          onArStatusChange={(status) => {
+            if (status === 'failed') {
+              setPermissionStatus('denied');
+              setPermissionSituation('permission-denied');
+              setModalCustomMessage(
+                'Kami membutuhkan akses kamera agar kamu dapat melihat objek 3D secara langsung melalui Augmented Reality.'
+              );
+              setCameraError('Izin akses kamera atau AR browser ditolak atau tidak tersedia.');
+              isPermissionModalDismissedRef.current = false;
+              setIsPermissionModalOpen(true);
+            }
+          }}
           className="w-full h-full"
         />
       </main>
@@ -712,7 +766,7 @@ export const CameraARViewer: React.FC<CameraARViewerProps> = ({
         onRetry={handleRetryPermission}
         onClose={() => {
           setIsPermissionModalOpen(false);
-          setIsPermissionModalDismissed(true);
+          isPermissionModalDismissedRef.current = true;
           setRetryFailed(false);
         }}
         isRetrying={isRetryingPermission}
