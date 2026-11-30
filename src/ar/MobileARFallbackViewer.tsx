@@ -235,14 +235,20 @@ export const MobileARFallbackViewer: React.FC<MobileARFallbackViewerProps> = ({
       if (document.visibilityState !== 'visible' || !launchedByUserRef.current) return;
 
       const arStatus = viewerRef.current?.getAttribute?.('ar-status');
-      launchedByUserRef.current = false;
       if (arStatus === 'session-started' || arStatus === 'object-placed') {
+        launchedByUserRef.current = false;
         return;
       }
 
       const denied = await checkAnyArPermissionDenied();
-      if (denied) {
+      if (denied || arStatus === 'failed') {
+        launchedByUserRef.current = false;
         showArDeniedModal(false);
+      } else {
+        // Allow trailing ar-status="failed" or activateAR() rejection to still trigger the modal
+        window.setTimeout(() => {
+          launchedByUserRef.current = false;
+        }, 1000);
       }
     };
 

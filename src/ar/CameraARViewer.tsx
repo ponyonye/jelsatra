@@ -137,9 +137,16 @@ export const CameraARViewer: React.FC<CameraARViewerProps> = ({
         let stream: MediaStream;
         try {
           stream = await navigator.mediaDevices.getUserMedia(constraints);
-        } catch {
-          // Fallback to basic unconstrained video if resolution constraints fail
-          stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+        } catch (constraintErr: any) {
+          // Only retry with unconstrained video when resolution/device constraints fail
+          if (
+            constraintErr?.name === 'OverconstrainedError' ||
+            constraintErr?.name === 'ConstraintNotSatisfiedError'
+          ) {
+            stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+          } else {
+            throw constraintErr;
+          }
         }
 
         streamRef.current = stream;
@@ -545,6 +552,7 @@ export const CameraARViewer: React.FC<CameraARViewerProps> = ({
             </div>
             <button
               onClick={() => {
+                setIsPermissionModalDismissed(false);
                 if (cameraError) {
                   setIsPermissionModalOpen(true);
                 } else {

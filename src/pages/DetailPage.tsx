@@ -65,15 +65,21 @@ export const DetailPage: React.FC = () => {
 
       const viewer = viewerRef.current;
       const arStatus = viewer?.getAttribute?.('ar-status');
-      launchedByUserRef.current = false;
 
       if (arStatus === 'session-started' || arStatus === 'object-placed') {
+        launchedByUserRef.current = false;
         return;
       }
 
-      if (denied) {
+      if (denied || arStatus === 'failed') {
+        launchedByUserRef.current = false;
         setInitialArError('permission-denied');
         setIsAROpen(true);
+      } else {
+        // Allow trailing ar-status="failed" or activateAR() rejection to still trigger the modal
+        window.setTimeout(() => {
+          launchedByUserRef.current = false;
+        }, 1000);
       }
     };
 
