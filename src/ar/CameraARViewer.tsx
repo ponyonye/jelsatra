@@ -155,24 +155,29 @@ export const CameraARViewer: React.FC<CameraARViewerProps> = ({
       try {
         setPermissionStatus('requesting');
 
-        const deniedByApi = isMobile
-          ? (await checkCameraOrArPermissionDenied()) || (!isExplicitUserAction && isWebXrPermissionDenied())
-          : await checkCameraPermissionDenied();
+        // Skip Permissions API pre-check on explicit user actions (e.g. "Coba Lagi") so
+        // getUserMedia() is called directly within the user gesture to re-trigger the browser prompt
+        // whenever browser policy permits it.
+        if (!isExplicitUserAction) {
+          const deniedByApi = isMobile
+            ? (await checkCameraOrArPermissionDenied()) || isWebXrPermissionDenied()
+            : await checkCameraPermissionDenied();
 
-        if (!isMountedRef.current) return false;
+          if (!isMountedRef.current) return false;
 
-        if (deniedByApi) {
-          stopWebcam();
-          setPermissionStatus('denied');
-          setPermissionSituation('permission-denied');
-          setModalCustomMessage(
-            'Kami membutuhkan akses kamera agar kamu dapat melihat objek 3D secara langsung melalui Augmented Reality.'
-          );
-          setNoticeMessage('Izin kamera ditolak. Anda dapat menggunakan Mode 3D Interaktif.');
-          if (isExplicitUserAction || !isPermissionModalDismissedRef.current) {
-            setIsPermissionModalOpen(true);
+          if (deniedByApi) {
+            stopWebcam();
+            setPermissionStatus('denied');
+            setPermissionSituation('permission-denied');
+            setModalCustomMessage(
+              'Kami membutuhkan akses kamera agar kamu dapat melihat objek 3D secara langsung melalui Augmented Reality.'
+            );
+            setNoticeMessage('Izin kamera ditolak. Anda dapat menggunakan Mode 3D Interaktif.');
+            if (!isPermissionModalDismissedRef.current) {
+              setIsPermissionModalOpen(true);
+            }
+            return false;
           }
-          return false;
         }
 
         if (!isMobile) {
@@ -563,34 +568,55 @@ export const CameraARViewer: React.FC<CameraARViewerProps> = ({
     }
   };
 
-  const handlePlaySound = () => {
-    if (animal.audioUrl) {
-      if (isPlayingAudio && audioRef.current) {
-        audioRef.current.pause();
-        audioRef.current.currentTime = 0;
-        setIsPlayingAudio(false);
-        return;
-      }
-
-      if (!audioRef.current) {
-        audioRef.current = new Audio(animal.audioUrl);
-        audioRef.current.onended = () => setIsPlayingAudio(false);
-        audioRef.current.onerror = () => {
-          setIsPlayingAudio(false);
-          setNoticeMessage(`Berkas audio suara ${animal.commonName} belum dapat dimuat.`);
-        };
-      }
-
-      audioRef.current
-        .play()
-        .then(() => setIsPlayingAudio(true))
-        .catch((err) => {
-          console.warn('Audio playback error:', err);
-          setIsPlayingAudio(false);
-        });
-    } else {
-      setNoticeMessage(`Berkas audio suara ${animal.commonName} sedang disiapkan oleh tim Assets.`);
+  // Reset audio element if selected animal changes while viewer stays mounted
+  useEffect(() => {
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current = null;
     }
+    setIsPlayingAudio(false);
+  }, [animal.audioUrl]);
+
+  const handlePlaySound = () => {
+    if (!animal.audioUrl) {
+      setNoticeMessage(`Berkas audio suara ${animal.commonName} sedang disiapkan oleh tim Assets.`);
+      return;
+    }
+
+    if (isPlayingAudio && audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.currentTime = 0;
+      setIsPlayingAudio(false);
+      return;
+    }
+
+    if (!audioRef.current) {
+      const audio = new Audio(animal.audioUrl);
+      audio.onended = () => setIsPlayingAudio(false);
+      audio.onerror = () => {
+        audioRef.current = null;
+        setIsPlayingAudio(false);
+        setNoticeMessage(`Berkas audio suara ${animal.commonName} belum dapat dimuat.`);
+      };
+      audioRef.current = audio;
+    } else {
+      audioRef.current.currentTime = 0;
+    }
+
+    audioRef.current
+      .play()
+      .then(() => {
+        if (isMountedRef.current) {
+          setIsPlayingAudio(true);
+        }
+      })
+      .catch((err) => {
+        console.warn('Audio playback error:', err);
+        setIsPlayingAudio(false);
+        if (err?.name !== 'AbortError') {
+          setNoticeMessage(`Tidak dapat memutar suara ${animal.commonName} di perangkat ini.`);
+        }
+      });
   };
 
   const modelSource = animal.modelGlb || '/models/poc-sample.glb';

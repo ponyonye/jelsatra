@@ -245,9 +245,9 @@ export const CameraPermissionModal: React.FC<CameraPermissionModalProps> = ({
           <div className="mb-4 p-3 rounded-2xl bg-amber-50 border border-amber-300/80 text-amber-900 text-xs flex items-start gap-2.5 shadow-xs animate-in fade-in duration-150">
             <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
             <div className="flex-1">
-              <p className="font-bold text-amber-950">Akses Kamera Masih Belum Diizinkan</p>
+              <p className="font-bold text-amber-950">Akses Kamera Masih Diblokir Browser</p>
               <p className="text-[11px] text-amber-800 mt-0.5 leading-snug">
-                Pastikan Anda telah mengubah status izin Kamera menjadi <strong>&quot;Izinkan&quot; (Allow)</strong> pada pengaturan peramban, lalu tekan tombol <strong>Coba Lagi</strong>.
+                Jika Anda sebelumnya memilih <strong>&quot;Never allow&quot; / Blokir</strong>, browser melarang website memunculkan pop-up izin otomatis. Ketuk ikon <strong>ⓘ / gembok</strong> di sebelah alamat website, ubah izin Kamera menjadi <strong>&quot;Izinkan&quot; (Allow)</strong> atau <strong>Reset izin</strong>, lalu tekan <strong>Coba Lagi</strong>.
               </p>
             </div>
           </div>
