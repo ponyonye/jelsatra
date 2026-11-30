@@ -1,0 +1,588 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { ChevronLeft, Move, ZoomIn, RotateCcw, Volume2, Sparkles, Info, Camera } from 'lucide-react';
+import { Animal } from '@/types/animal';
+import ModelViewer from './ModelViewer';
+import CameraPermissionModal, { CameraErrorSituation } from '@/components/common/CameraPermissionModal';
+
+interface MobileARFallbackViewerProps {
+  animal: Animal;
+  onClose: () => void;
+  initialPermissionSituation?: CameraErrorSituation;
+  checkCameraOnMount?: boolean;
+}
+
+/**
+ * Production Mobile 3D Fallback & AR Experience (Figma Mockup 8).
+ * Displayed on smartphones when native AR (Scene Viewer / Quick Look) is unavailable
+ * or when camera permission is denied/blocked. Never loads desktop testing webcam UI.
+ */
+export const MobileARFallbackViewer: React.FC<MobileARFallbackViewerProps> = ({
+  animal,
+  onClose,
+  initialPermissionSituation,
+  checkCameraOnMount = false
+}) => {
+  const viewerRef = useRef<any>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const hasAttemptedPermissionRef = useRef<boolean>(false);
+  const launchedByUserRef = useRef<boolean>(false);
+  const retryTimerRef = useRef<number | null>(null);
+
+  const [isPlayingAudio, setIsPlayingAudio] = useState<boolean>(false);
+  const [noticeMessage, setNoticeMessage] = useState<string>(
+    initialPermissionSituation === 'permission-denied'
+      ? 'Izin kamera belum diaktifkan. Menampilkan Mode 3D Interaktif.'
+      : ''
+  );
+  const [canActivateNativeAR, setCanActivateNativeAR] = useState<boolean>(false);
+
+  const checkAnyArPermissionDenied = useCallback(async (): Promise<boolean> => {
+    if (typeof navigator === 'undefined' || !navigator.permissions || typeof navigator.permissions.query !== 'function') {
+      return false;
+    }
+
+    const permissionNames = ['xr-spatial-tracking', 'camera'] as PermissionName[];
+    for (const name of permissionNames) {
+      try {
+        const status = await navigator.permissions.query({ name });
+        if (status.state === 'denied') {
+          return true;
+        }
+      } catch {
+        // Browsers such as Safari iOS do not support querying these names
+      }
+    }
+    return false;
+  }, []);
+
+  // Explicit permission & modal state machine
+  const [permissionStatus, setPermissionStatus] = useState<'idle' | 'requesting' | 'granted' | 'denied' | 'error'>(
+    initialPermissionSituation ? 'denied' : 'idle'
+  );
+  const [isPermissionModalOpen, setIsPermissionModalOpen] = useState<boolean>(
+    Boolean(initialPermissionSituation)
+  );
+  const [isPermissionModalDismissed, setIsPermissionModalDismissed] = useState<boolean>(false);
+  const [permissionSituation, setPermissionSituation] = useState<CameraErrorSituation>(
+    initialPermissionSituation || 'permission-denied'
+  );
+  const [modalCustomMessage, setModalCustomMessage] = useState<string>('');
+  const [isRetryingPermission, setIsRetryingPermission] = useState<boolean>(false);
+  const [retryFailed, setRetryFailed] = useState<boolean>(false);
+
+  /**
+   * Probes mobile camera permission via getUserMedia and immediately releases the stream,
+   * since native mobile AR uses Scene Viewer / WebXR / Quick Look rather than desktop webcam overlay.
+   */
+  const requestCameraPermission = useCallback(
+    async (isExplicitUserAction: boolean = false): Promise<boolean> => {
+      if (
+        typeof window !== 'undefined' &&
+        !window.isSecureContext &&
+        window.location.hostname !== 'localhost' &&
+        window.location.hostname !== '127.0.0.1'
+      ) {
+        setPermissionStatus('error');
+        setPermissionSituation('insecure-context');
+        setModalCustomMessage('Akses kamera browser memerlukan koneksi aman (HTTPS).');
+        if (isExplicitUserAction || !isPermissionModalDismissed) {
+          setIsPermissionModalOpen(true);
+        }
+        return false;
+      }
+
+      if (
+        typeof navigator === 'undefined' ||
+        !navigator.mediaDevices ||
+        typeof navigator.mediaDevices.getUserMedia !== 'function'
+      ) {
+        setPermissionStatus('error');
+        setPermissionSituation('unsupported-browser');
+        setModalCustomMessage('Peramban tidak mendukung akses kamera.');
+        if (isExplicitUserAction || !isPermissionModalDismissed) {
+          setIsPermissionModalOpen(true);
+        }
+        return false;
+      }
+
+      try {
+        setPermissionStatus('requesting');
+
+        const anyArDenied = await checkAnyArPermissionDenied();
+        if (anyArDenied) {
+          setPermissionStatus('denied');
+          setPermissionSituation('permission-denied');
+          setModalCustomMessage(
+            'Kami membutuhkan akses kamera agar kamu dapat melihat objek 3D secara langsung melalui Augmented Reality.'
+          );
+          setNoticeMessage('Izin kamera ditolak. Anda dapat menggunakan Mode 3D Interaktif.');
+          if (isExplicitUserAction || !isPermissionModalDismissed) {
+            setIsPermissionModalOpen(true);
+          }
+          return false;
+        }
+
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: 'environment' } },
+          audio: false
+        });
+        // Immediately stop probe tracks so hardware camera is free for Scene Viewer / WebXR
+        stream.getTracks().forEach((track) => track.stop());
+
+        setPermissionStatus('granted');
+        setIsPermissionModalOpen(false);
+        setIsPermissionModalDismissed(false);
+        setRetryFailed(false);
+        setNoticeMessage('');
+        return true;
+      } catch (err: any) {
+        console.warn('Mobile camera permission error:', err);
+
+        if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+          setPermissionStatus('denied');
+          setPermissionSituation('permission-denied');
+          setModalCustomMessage(
+            'Kami membutuhkan akses kamera agar kamu dapat melihat objek 3D secara langsung melalui Augmented Reality.'
+          );
+          setNoticeMessage('Izin kamera ditolak. Anda dapat menggunakan Mode 3D Interaktif.');
+        } else if (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError') {
+          setPermissionStatus('error');
+          setPermissionSituation('camera-unavailable');
+          setModalCustomMessage('Kamera tidak ditemukan pada perangkat ini.');
+          setNoticeMessage('Kamera tidak tersedia. Menampilkan Mode 3D Interaktif.');
+        } else if (err.name === 'NotReadableError' || err.name === 'TrackStartError') {
+          setPermissionStatus('error');
+          setPermissionSituation('camera-in-use');
+          setModalCustomMessage('Kamera sedang digunakan oleh aplikasi lain.');
+          setNoticeMessage('Kamera sedang digunakan aplikasi lain.');
+        } else {
+          setPermissionStatus('error');
+          setPermissionSituation('general-error');
+          setModalCustomMessage(err.message || 'Gagal mengakses kamera.');
+          setNoticeMessage('Mode AR tidak tersedia. Menampilkan Mode 3D Interaktif.');
+        }
+
+        if (isExplicitUserAction || !isPermissionModalDismissed) {
+          setIsPermissionModalOpen(true);
+        }
+        return false;
+      }
+    },
+    [checkAnyArPermissionDenied, isPermissionModalDismissed]
+  );
+
+  // Check camera permission at most once on mount if requested and not already initialized with an error
+  useEffect(() => {
+    if (
+      checkCameraOnMount &&
+      !initialPermissionSituation &&
+      !hasAttemptedPermissionRef.current &&
+      permissionStatus === 'idle'
+    ) {
+      hasAttemptedPermissionRef.current = true;
+      requestCameraPermission(false);
+    }
+  }, [checkCameraOnMount, initialPermissionSituation, permissionStatus, requestCameraPermission]);
+
+  // Escape key & unmount audio cleanup
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (isPermissionModalOpen) {
+          setIsPermissionModalOpen(false);
+          setIsPermissionModalDismissed(true);
+          setRetryFailed(false);
+        } else {
+          onClose();
+        }
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current = null;
+      }
+    };
+  }, [isPermissionModalOpen, onClose]);
+
+  const showArDeniedModal = useCallback(
+    (respectDismissed: boolean = false) => {
+      setPermissionStatus('denied');
+      setPermissionSituation('permission-denied');
+      setModalCustomMessage(
+        'Kami membutuhkan akses kamera agar kamu dapat melihat objek 3D secara langsung melalui Augmented Reality.'
+      );
+      setNoticeMessage('Izin kamera ditolak. Anda dapat menggunakan Mode 3D Interaktif.');
+      if (!respectDismissed) {
+        setIsPermissionModalDismissed(false);
+        setIsPermissionModalOpen(true);
+      } else if (!isPermissionModalDismissed) {
+        setIsPermissionModalOpen(true);
+      }
+    },
+    [isPermissionModalDismissed]
+  );
+
+  // Sync permission denial when returning from external AR / permission dialog
+  useEffect(() => {
+    const handleVisibilityChange = async () => {
+      if (document.visibilityState !== 'visible' || !launchedByUserRef.current) return;
+
+      const arStatus = viewerRef.current?.getAttribute?.('ar-status');
+      launchedByUserRef.current = false;
+      if (arStatus === 'session-started' || arStatus === 'object-placed') {
+        return;
+      }
+
+      const denied = await checkAnyArPermissionDenied();
+      if (denied) {
+        showArDeniedModal(false);
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [checkAnyArPermissionDenied, showArDeniedModal]);
+
+  const handleLaunchNativeAR = useCallback(() => {
+    const viewer = viewerRef.current;
+    if (viewer && typeof viewer.activateAR === 'function') {
+      try {
+        launchedByUserRef.current = true;
+        const arPromise = viewer.activateAR();
+        if (arPromise && typeof arPromise.catch === 'function') {
+          arPromise.catch((err: any) => {
+            console.warn('Native AR rejected:', err);
+            if (launchedByUserRef.current) {
+              launchedByUserRef.current = false;
+              showArDeniedModal(false);
+            }
+          });
+        }
+      } catch (err) {
+        console.warn('Native AR threw:', err);
+        if (launchedByUserRef.current) {
+          launchedByUserRef.current = false;
+          showArDeniedModal(false);
+        }
+      }
+    } else {
+      launchedByUserRef.current = false;
+      setIsPermissionModalDismissed(false);
+      requestCameraPermission(true);
+    }
+  }, [requestCameraPermission, showArDeniedModal]);
+
+  const handleRetryPermission = useCallback(async () => {
+    if (isRetryingPermission) return;
+    setIsRetryingPermission(true);
+    setIsPermissionModalDismissed(false);
+
+    const granted = await requestCameraPermission(true);
+    if (granted) {
+      setIsPermissionModalOpen(false);
+      setRetryFailed(false);
+      setPermissionStatus('granted');
+
+      const viewer = viewerRef.current;
+      if (viewer?.canActivateAR && typeof viewer.activateAR === 'function') {
+        try {
+          launchedByUserRef.current = true;
+          const arPromise = viewer.activateAR();
+          if (arPromise && typeof arPromise.catch === 'function') {
+            arPromise.catch((err: any) => {
+              console.warn('Post-retry native AR launch rejected:', err);
+              if (retryTimerRef.current !== null) {
+                window.clearTimeout(retryTimerRef.current);
+                retryTimerRef.current = null;
+              }
+              if (launchedByUserRef.current) {
+                launchedByUserRef.current = false;
+                setNoticeMessage("Izin kamera aktif — ketuk 'Mulai AR' di pojok kanan atas untuk masuk ke mode AR.");
+              }
+            });
+          }
+
+          if (retryTimerRef.current !== null) {
+            window.clearTimeout(retryTimerRef.current);
+          }
+          retryTimerRef.current = window.setTimeout(() => {
+            retryTimerRef.current = null;
+            const arStatus = viewerRef.current?.getAttribute?.('ar-status');
+            if (
+              launchedByUserRef.current &&
+              document.visibilityState === 'visible' &&
+              arStatus !== 'session-started' &&
+              arStatus !== 'object-placed'
+            ) {
+              launchedByUserRef.current = false;
+              setNoticeMessage("Izin kamera aktif — ketuk 'Mulai AR' di pojok kanan atas untuk masuk ke mode AR.");
+            }
+          }, 700);
+        } catch (err) {
+          console.warn('Post-retry native AR launch error:', err);
+          launchedByUserRef.current = false;
+          setNoticeMessage("Izin kamera aktif — ketuk 'Mulai AR' di pojok kanan atas untuk masuk ke mode AR.");
+        }
+      } else {
+        setNoticeMessage('Izin kamera aktif — Anda dapat menggunakan Mode 3D Interaktif.');
+      }
+    } else {
+      setIsPermissionModalOpen(true);
+      setRetryFailed(true);
+    }
+
+    setIsRetryingPermission(false);
+  }, [isRetryingPermission, requestCameraPermission]);
+
+  const handleResetCamera = () => {
+    const viewer = viewerRef.current;
+    if (viewer) {
+      viewer.cameraOrbit = animal.initialCameraOrbit || '0deg 75deg 105%';
+      if (animal.modelOrientation) {
+        viewer.orientation = animal.modelOrientation;
+      }
+      viewer.cameraTarget = 'auto auto auto';
+      viewer.fieldOfView = 'auto';
+      if (typeof viewer.jumpCameraToGoal === 'function') {
+        viewer.jumpCameraToGoal();
+      }
+    }
+  };
+
+  const handlePlaySound = () => {
+    if (animal.audioUrl) {
+      if (isPlayingAudio && audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current.currentTime = 0;
+        setIsPlayingAudio(false);
+        return;
+      }
+
+      if (!audioRef.current) {
+        audioRef.current = new Audio(animal.audioUrl);
+        audioRef.current.onended = () => setIsPlayingAudio(false);
+        audioRef.current.onerror = () => {
+          setIsPlayingAudio(false);
+          setNoticeMessage(`Berkas audio suara ${animal.commonName} belum dapat dimuat.`);
+        };
+      }
+
+      audioRef.current
+        .play()
+        .then(() => setIsPlayingAudio(true))
+        .catch((err) => {
+          console.warn('Audio playback error:', err);
+          setIsPlayingAudio(false);
+        });
+    } else {
+      setNoticeMessage(`Berkas audio suara ${animal.commonName} sedang disiapkan oleh tim Assets.`);
+    }
+  };
+
+  const modelSource = animal.modelGlb || '/models/poc-sample.glb';
+
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-900 text-white flex flex-col justify-between overflow-hidden select-none">
+      {/* Top Header matching Figma Mockup 8 */}
+      <header className="relative z-20 flex items-center justify-between px-4 py-3 safe-top bg-slate-950/80 backdrop-blur border-b border-slate-800">
+        <button
+          onClick={onClose}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white border border-slate-700 shadow-md active:scale-95 transition cursor-pointer"
+          aria-label="Tutup Tampilan 3D"
+        >
+          <ChevronLeft className="w-4 h-4" />
+          <span>Kembali</span>
+        </button>
+
+        <h2 className="text-xs font-bold tracking-wider uppercase text-slate-200">
+          SATWA (AR)
+        </h2>
+
+        {canActivateNativeAR ? (
+          <button
+            onClick={handleLaunchNativeAR}
+            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white shadow-md active:scale-95 transition cursor-pointer"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>Mulai AR</span>
+          </button>
+        ) : (
+          <div className="w-16" />
+        )}
+      </header>
+
+      {/* Dismissible Notice Banner in Mobile Fallback 3D Mode (Persistent Izin button while denied) */}
+      {(noticeMessage || permissionStatus === 'denied') && (
+        <div className="relative z-20 mx-4 mt-2">
+          <div
+            className={`p-2.5 rounded-2xl border text-xs flex items-center justify-between gap-2.5 shadow-lg ${
+              permissionStatus === 'granted'
+                ? 'bg-emerald-950/85 border-emerald-500/40 text-emerald-200'
+                : 'bg-amber-950/80 border-amber-500/40 text-amber-200'
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              <Info
+                className={`w-4 h-4 shrink-0 ${
+                  permissionStatus === 'granted' ? 'text-emerald-400' : 'text-amber-400'
+                }`}
+              />
+              <p className="leading-snug text-[11px]">
+                {noticeMessage || 'Izin kamera belum diaktifkan. Menampilkan Mode 3D Interaktif.'}
+              </p>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {permissionStatus === 'denied' && (
+                <button
+                  onClick={() => {
+                    setIsPermissionModalDismissed(false);
+                    setIsPermissionModalOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 text-[10px] font-bold border border-amber-400/40 cursor-pointer"
+                >
+                  <Camera className="w-3 h-3" />
+                  <span>Izin</span>
+                </button>
+              )}
+              {permissionStatus !== 'denied' && (
+                <button
+                  onClick={() => setNoticeMessage('')}
+                  className="text-current opacity-80 hover:opacity-100 text-xs px-1.5 py-0.5 rounded cursor-pointer"
+                  aria-label="Tutup pemberitahuan"
+                >
+                  ✕
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Gesture Hints Pill matching Figma Mockup 8 */}
+      <div className="relative z-20 mx-auto px-4 w-full max-w-sm mt-3">
+        <div className="flex items-center justify-center gap-4 py-2 px-4 rounded-full bg-slate-950/85 backdrop-blur border border-slate-800 text-xs text-slate-300 shadow-lg">
+          <div className="flex items-center gap-1.5">
+            <Move className="w-3.5 h-3.5 text-emerald-400" />
+            <span className="text-[11px]">Geser satu jari untuk memutar</span>
+          </div>
+          <span className="text-slate-600">•</span>
+          <div className="flex items-center gap-1.5">
+            <ZoomIn className="w-3.5 h-3.5 text-emerald-400" />
+            <span className="text-[11px]">Cubit untuk memperbesar</span>
+          </div>
+        </div>
+      </div>
+
+      {/* Decorative dashed circle reticle in background matching Mockup 8 */}
+      <div className="absolute inset-0 pointer-events-none flex items-center justify-center opacity-30">
+        <div className="w-72 h-72 rounded-full border-2 border-dashed border-slate-600/60 flex items-center justify-center">
+          <div className="w-48 h-48 rounded-full border border-slate-700/40" />
+        </div>
+      </div>
+
+      {/* Central 3D Model Viewer Web Component */}
+      <main className="relative flex-1 w-full h-full flex items-center justify-center z-10">
+        <ModelViewer
+          modelRef={viewerRef}
+          src={modelSource}
+          iosSrc={animal.modelUsdz}
+          alt={`Model 3D ${animal.commonName}`}
+          poster={animal.heroImage}
+          autoRotate={false}
+          cameraControls={true}
+          ar={true}
+          arPlacement="floor"
+          arScale="auto"
+          showArButton={false}
+          orientation={animal.modelOrientation}
+          cameraOrbit={animal.initialCameraOrbit}
+          onLoad={() => {
+            if (viewerRef.current?.canActivateAR) {
+              setCanActivateNativeAR(true);
+            }
+          }}
+          onArStatusChange={(status) => {
+            if (status === 'session-started' || status === 'object-placed') {
+              launchedByUserRef.current = false;
+              if (retryTimerRef.current !== null) {
+                window.clearTimeout(retryTimerRef.current);
+                retryTimerRef.current = null;
+              }
+              setNoticeMessage('');
+              setPermissionStatus('granted');
+            } else if (status === 'failed' && launchedByUserRef.current) {
+              launchedByUserRef.current = false;
+              if (retryTimerRef.current !== null) {
+                window.clearTimeout(retryTimerRef.current);
+                retryTimerRef.current = null;
+              }
+              showArDeniedModal(false);
+            }
+          }}
+          className="w-full h-full"
+        />
+      </main>
+
+      {/* Bottom Controls matching Mockup 8 */}
+      <footer className="relative z-20 px-4 pb-4 safe-bottom flex flex-col gap-3 max-w-md mx-auto w-full">
+        <div className="grid grid-cols-2 gap-3">
+          <button
+            onClick={handleResetCamera}
+            className="flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl border border-slate-700 bg-slate-800/80 hover:bg-slate-700 text-slate-100 text-xs font-semibold shadow-md active:scale-95 transition cursor-pointer"
+          >
+            <RotateCcw className="w-4 h-4 text-slate-300" />
+            <span>Reset Posisi</span>
+          </button>
+
+          <button
+            onClick={handlePlaySound}
+            className={`flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl text-xs font-bold shadow-md active:scale-95 transition cursor-pointer ${
+              isPlayingAudio
+                ? 'bg-amber-600 text-white animate-pulse'
+                : 'bg-amber-500 hover:bg-amber-400 text-slate-950'
+            }`}
+            aria-label={isPlayingAudio ? 'Hentikan Suara Satwa' : 'Putar Suara Satwa'}
+          >
+            <Volume2 className="w-4 h-4" />
+            <span>{isPlayingAudio ? 'Hentikan Suara' : 'Suara Satwa'}</span>
+          </button>
+        </div>
+
+        <div className="bg-white text-slate-900 rounded-2xl p-3.5 shadow-2xl text-center border border-slate-100">
+          <h3 className="text-base font-extrabold tracking-tight text-slate-900">
+            {animal.commonName}
+          </h3>
+          <p className="text-xs italic text-slate-500 font-medium mt-0.5">
+            {animal.scientificName}
+          </p>
+        </div>
+      </footer>
+
+      {/* Custom Camera Permission Guidance Modal */}
+      <CameraPermissionModal
+        isOpen={isPermissionModalOpen}
+        situation={permissionSituation}
+        customMessage={modalCustomMessage}
+        onRetry={handleRetryPermission}
+        onClose={() => {
+          setIsPermissionModalOpen(false);
+          setIsPermissionModalDismissed(true);
+          setRetryFailed(false);
+        }}
+        isRetrying={isRetryingPermission}
+        retryFailed={retryFailed}
+      />
+    </div>
+  );
+};
+
+export default MobileARFallbackViewer;

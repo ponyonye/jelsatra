@@ -3,6 +3,8 @@ import { useParams, useNavigate } from 'react-router-dom';
 import animalsData from '@/data/animals.json';
 import { Animal } from '@/types/animal';
 import CameraARViewer from '@/ar/CameraARViewer';
+import MobileARFallbackViewer from '@/ar/MobileARFallbackViewer';
+import { isMobileDevice } from '@/utils/device';
 
 export const ARViewerPage: React.FC = () => {
   const { slug } = useParams<{ slug: string }>();
@@ -28,11 +30,18 @@ export const ARViewerPage: React.FC = () => {
     );
   }
 
-  return (
+  return isMobileDevice() ? (
+    <MobileARFallbackViewer
+      animal={animal}
+      onClose={() => navigate(`/satwa/${animal.slug}`)}
+      checkCameraOnMount={true}
+    />
+  ) : (
     <CameraARViewer
       animal={animal}
       onClose={() => navigate(`/satwa/${animal.slug}`)}
       showNativeARButton={true}
+      autoStartCamera={true}
     />
   );
 };

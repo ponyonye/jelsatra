@@ -65,11 +65,11 @@ export const ModelViewer: React.FC<ModelViewerProps> = ({
   const [isArSupported, setIsArSupported] = useState<boolean>(false);
   const [arStatus, setArStatus] = useState<string>('not-presenting');
 
-  // Store latest callbacks in a ref to avoid re-subscribing useEffect when callbacks change identity
-  const callbacksRef = useRef({ onLoad, onError, onProgress, onArStatusChange });
-  useEffect(() => {
-    callbacksRef.current = { onLoad, onError, onProgress, onArStatusChange };
-  });
+  // Store latest callbacks in refs synchronously to prevent stale closures in DOM event listeners
+  const callbacksRef = useRef({ onLoad, onError, onProgress });
+  const onArStatusChangeRef = useRef(onArStatusChange);
+  callbacksRef.current = { onLoad, onError, onProgress };
+  onArStatusChangeRef.current = onArStatusChange;
 
   useEffect(() => {
     const el = viewerRef.current;
@@ -114,7 +114,7 @@ export const ModelViewer: React.FC<ModelViewerProps> = ({
     const handleArStatus = (event: any) => {
       const status = event.detail?.status || 'not-presenting';
       setArStatus(status);
-      callbacksRef.current.onArStatusChange?.(status);
+      onArStatusChangeRef.current?.(status);
       if (status === 'failed') {
         setIsArSupported(false);
       }
