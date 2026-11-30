@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { ChevronLeft, MapPin, Utensils, Sparkles, Box, Loader2 } from 'lucide-react';
 import animalsData from '@/data/animals.json';
@@ -6,25 +6,11 @@ import { Animal } from '@/types/animal';
 import { ConservationBadge } from '@/components/common/ConservationBadge';
 import ModelViewer from '@/ar/ModelViewer';
 import CameraARViewer from '@/ar/CameraARViewer';
-import MobileARFallbackViewer from '@/ar/MobileARFallbackViewer';
-import { CameraErrorSituation } from '@/components/common/CameraPermissionModal';
-import { isMobileDevice } from '@/utils/device';
-import {
-  checkCameraOrArPermissionDenied,
-  checkWebXRARSupport,
-  isWebXRCandidate,
-  isWebXrPermissionDenied,
-  setWebXrPermissionDenied
-} from '@/utils/arPermissions';
 
 export const DetailPage: React.FC = () => {
   const { slug } = useParams<{ slug: string }>();
   const navigate = useNavigate();
   const viewerRef = useRef<any>(null);
-  const launchedByUserRef = useRef<boolean>(false);
-  const preCheckedDeniedRef = useRef<boolean>(false);
-  const arFallbackTimerRef = useRef<number | null>(null);
-  const isAROpenRef = useRef<boolean>(false);
 
   const animals: Animal[] = animalsData as Animal[];
   const animal = animals.find((a) => a.slug === slug);
@@ -32,111 +18,6 @@ export const DetailPage: React.FC = () => {
   const [isModelReady, setIsModelReady] = useState<boolean>(false);
   const [loadPercent, setLoadPercent] = useState<number>(0);
   const [isAROpen, setIsAROpen] = useState<boolean>(false);
-  const [initialArError, setInitialArError] = useState<CameraErrorSituation | undefined>(undefined);
-  const [useWebXRMode, setUseWebXRMode] = useState<boolean>(() => isWebXRCandidate());
-
-  isAROpenRef.current = isAROpen;
-
-  const openDeniedFallback = () => {
-    if (arFallbackTimerRef.current !== null) {
-      window.clearTimeout(arFallbackTimerRef.current);
-      arFallbackTimerRef.current = null;
-    }
-    launchedByUserRef.current = false;
-    setWebXrPermissionDenied(true);
-    preCheckedDeniedRef.current = true;
-    setInitialArError('permission-denied');
-    setIsAROpen(true);
-  };
-
-  useEffect(() => {
-    let isMounted = true;
-    let cameraPermissionStatus: PermissionStatus | null = null;
-
-    const syncPermissionState = async () => {
-      const denied = (await checkCameraOrArPermissionDenied()) || isWebXrPermissionDenied();
-      if (isMounted) {
-        preCheckedDeniedRef.current = denied;
-      }
-      return denied;
-    };
-
-    const handlePermissionChange = () => {
-      if (!isMounted || !cameraPermissionStatus) return;
-      if (cameraPermissionStatus.state === 'denied') {
-        preCheckedDeniedRef.current = true;
-      } else {
-        preCheckedDeniedRef.current = isWebXrPermissionDenied();
-      }
-    };
-
-    syncPermissionState();
-
-    checkWebXRARSupport().then((supported) => {
-      if (isMounted) {
-        setUseWebXRMode(supported);
-      }
-    });
-
-    if (
-      typeof navigator !== 'undefined' &&
-      navigator.permissions &&
-      typeof navigator.permissions.query === 'function'
-    ) {
-      navigator.permissions
-        .query({ name: 'camera' as PermissionName })
-        .then((status) => {
-          if (!isMounted) return;
-          cameraPermissionStatus = status;
-          if (status.state === 'denied') {
-            preCheckedDeniedRef.current = true;
-          }
-          status.addEventListener?.('change', handlePermissionChange);
-        })
-        .catch(() => {
-          // Ignore browsers without camera permission query support
-        });
-    }
-
-    const handleVisibilityChange = async () => {
-      if (document.visibilityState !== 'visible') return;
-
-      const denied = await syncPermissionState();
-      if (!isMounted || !launchedByUserRef.current || isAROpenRef.current) return;
-
-      const viewer = viewerRef.current;
-      const arStatus = viewer?.getAttribute?.('ar-status');
-
-      if (arStatus === 'session-started' || arStatus === 'object-placed') {
-        launchedByUserRef.current = false;
-        return;
-      }
-
-      if (denied || arStatus === 'failed') {
-        openDeniedFallback();
-      } else {
-        // Allow trailing ar-status="failed" or activateAR() rejection to still trigger the modal
-        if (arFallbackTimerRef.current !== null) {
-          window.clearTimeout(arFallbackTimerRef.current);
-        }
-        arFallbackTimerRef.current = window.setTimeout(() => {
-          arFallbackTimerRef.current = null;
-          launchedByUserRef.current = false;
-        }, 1000);
-      }
-    };
-
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    return () => {
-      isMounted = false;
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      cameraPermissionStatus?.removeEventListener?.('change', handlePermissionChange);
-      if (arFallbackTimerRef.current !== null) {
-        window.clearTimeout(arFallbackTimerRef.current);
-        arFallbackTimerRef.current = null;
-      }
-    };
-  }, []);
 
   if (!animal) {
     return (
@@ -158,76 +39,10 @@ export const DetailPage: React.FC = () => {
   const modelSource = animal.modelGlb || '/models/poc-sample.glb';
 
   /**
-   * Smart AR Launch:
-   * - On mobile devices supporting Native AR (Android ARCore / Google Scene Viewer & iOS Quick Look),
-   *   directly launches native AR mode within the user gesture.
-   * - On laptops/desktops or devices without native ARCore, launches the in-browser Webcam AR mode.
-   * - If native AR fails or is unavailable on Android, automatically falls back to Webcam AR mode.
+   * Opens the unified SATWA (AR) experience across both Mobile and Desktop/Laptop.
    */
   const handleStartAR = () => {
-    const viewer = viewerRef.current;
-    const mobile = isMobileDevice();
-
-    if (!mobile) {
-      // Desktop/laptop always uses in-browser Webcam AR experience
-      launchedByUserRef.current = false;
-      setInitialArError(undefined);
-      setIsAROpen(true);
-      return;
-    }
-
-    // Synchronous cached pre-check: avoids awaiting before activateAR() so transient user activation is preserved
-    if (preCheckedDeniedRef.current || isWebXrPermissionDenied()) {
-      launchedByUserRef.current = false;
-      setInitialArError('permission-denied');
-      setIsAROpen(true);
-      return;
-    }
-
-    if (viewer && viewer.canActivateAR) {
-      try {
-        launchedByUserRef.current = true;
-        const arPromise = viewer.activateAR();
-        if (arPromise && typeof arPromise.then === 'function') {
-          arPromise.then(
-            () => {
-              // When WebXR-only mode settles without starting an AR session or firing ar-status="failed",
-              // still open the permission guidance modal instead of silently doing nothing.
-              if (useWebXRMode && launchedByUserRef.current) {
-                const status = viewerRef.current?.getAttribute?.('ar-status');
-                if (status !== 'session-started' && status !== 'object-placed') {
-                  if (arFallbackTimerRef.current !== null) {
-                    window.clearTimeout(arFallbackTimerRef.current);
-                  }
-                  arFallbackTimerRef.current = window.setTimeout(() => {
-                    arFallbackTimerRef.current = null;
-                    if (launchedByUserRef.current) {
-                      openDeniedFallback();
-                    }
-                  }, 100);
-                }
-              }
-            },
-            (err: any) => {
-              console.warn('Native AR activation rejected, switching to fallback AR:', err);
-              if (launchedByUserRef.current) {
-                openDeniedFallback();
-              }
-            }
-          );
-        }
-      } catch (err: any) {
-        console.warn('Native AR threw synchronously, switching to fallback AR:', err);
-        if (launchedByUserRef.current) {
-          openDeniedFallback();
-        }
-      }
-    } else {
-      // Non-ARCore devices or when WebXR was previously blocked
-      launchedByUserRef.current = false;
-      setInitialArError(undefined);
-      setIsAROpen(true);
-    }
+    setIsAROpen(true);
   };
 
   return (
@@ -266,27 +81,12 @@ export const DetailPage: React.FC = () => {
             poster={animal.heroImage}
             autoRotate={false}
             cameraControls={true}
-            ar={true}
-            arModes={useWebXRMode ? 'webxr' : 'scene-viewer quick-look'}
-            arPlacement="floor"
-            arScale="auto"
+            ar={false}
             showArButton={false}
             orientation={animal.modelOrientation}
             cameraOrbit={animal.initialCameraOrbit}
             onLoad={() => setIsModelReady(true)}
             onProgress={(p) => setLoadPercent(p)}
-            onArStatusChange={(status) => {
-              if (status === 'session-started' || status === 'object-placed') {
-                if (arFallbackTimerRef.current !== null) {
-                  window.clearTimeout(arFallbackTimerRef.current);
-                  arFallbackTimerRef.current = null;
-                }
-                launchedByUserRef.current = false;
-                setWebXrPermissionDenied(false);
-              } else if (status === 'failed' && launchedByUserRef.current) {
-                openDeniedFallback();
-              }
-            }}
             className="w-full h-full"
           />
         </div>
@@ -364,7 +164,7 @@ export const DetailPage: React.FC = () => {
         </div>
       </main>
 
-      {/* Fixed Bottom Action Bar: Directly launches Fullscreen AR with Laptop Webcam */}
+      {/* Fixed Bottom Action Bar */}
       <aside className="fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-100 p-4 safe-bottom">
         <div className="max-w-md mx-auto">
           <button
@@ -392,34 +192,14 @@ export const DetailPage: React.FC = () => {
         </div>
       </aside>
 
-      {/* Separated AR Experience: Mobile Production 3D Fallback vs Desktop Webcam Testing Viewer */}
-      {isAROpen &&
-        (isMobileDevice() ? (
-          <MobileARFallbackViewer
-            animal={animal}
-            onClose={() => {
-              launchedByUserRef.current = false;
-              setIsAROpen(false);
-              setInitialArError(undefined);
-              checkCameraOrArPermissionDenied().then((denied) => {
-                preCheckedDeniedRef.current = denied || isWebXrPermissionDenied();
-              });
-            }}
-            initialPermissionSituation={initialArError}
-            checkCameraOnMount={!initialArError}
-          />
-        ) : (
-          <CameraARViewer
-            animal={animal}
-            onClose={() => {
-              launchedByUserRef.current = false;
-              setIsAROpen(false);
-              setInitialArError(undefined);
-            }}
-            showNativeARButton={true}
-            autoStartCamera={true}
-          />
-        ))}
+      {/* Unified SATWA (AR) Viewer Experience */}
+      {isAROpen && (
+        <CameraARViewer
+          animal={animal}
+          onClose={() => setIsAROpen(false)}
+          autoStartCamera={true}
+        />
+      )}
     </div>
   );
 };
